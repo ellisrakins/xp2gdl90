@@ -3,11 +3,12 @@
 [![Build Status](https://github.com/ellisrakins/xp2gdl90/actions/workflows/build.yml/badge.svg)](https://github.com/ellisrakins/xp2gdl90/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-A native X-Plane 12 plugin that broadcasts real-time ownship data in GDL90 format via UDP. This private fork is configured for the aicopilot hardware-in-the-loop endpoint while remaining compatible with ForeFlight, Garmin Pilot, WingX, and other GDL90 consumers.
+A native X-Plane 12 plugin that broadcasts real-time ownship and TCAS traffic data in GDL90 format via UDP. This private fork is configured for the aicopilot hardware-in-the-loop endpoint while remaining compatible with ForeFlight, Garmin Pilot, WingX, and other GDL90 consumers.
 
 ## Features
 
 - **Real-time Position Broadcasting**: Ownship position, altitude, speed, and heading
+- **AI and Live Traffic Broadcasting**: Exports up to 63 sparse TCAS targets populated by X-Plane AI, LiveTraffic, multiplayer, or another traffic provider
 - **High Performance**: Native C++ plugin, minimal CPU overhead
 - **Cross-Platform**: Windows, macOS (Universal), and Linux support
 - **Fully Configurable**: In-sim settings UI with persistent JSON configuration
@@ -46,11 +47,14 @@ The checked-in default and installed configuration target the current aicopilot 
   "target_ip": "192.168.10.219",
   "target_port": 4000,
   "heartbeat_rate": 1.0,
-  "position_rate": 2.0
+  "position_rate": 2.0,
+  "traffic_enabled": true,
+  "traffic_rate": 1.0,
+  "traffic_max_targets": 63
 }
 ```
 
-This stream supplies simulated ownship state. Live/recorded traffic remains a separate ADS-B input; this version does not synthesize GDL90 Traffic Report messages from X-Plane AI or multiplayer aircraft.
+This stream supplies simulated ownship state plus Traffic Report messages for X-Plane TCAS slots. With LiveTraffic controlling TCAS, its adsb.fi targets are therefore carried through the same GDL90 capture/replay path used by aicopilot and SKyEyes.
 
 ### Finding Your iPad's IP Address
 
@@ -155,6 +159,16 @@ Use a specific host, a subnet broadcast address such as `192.168.10.255`, or the
 
 The high-integrity defaults prevent EFB applications from filtering the simulated ownship report.
 
+### Traffic Settings
+
+```json
+"traffic_enabled": true,
+"traffic_rate": 1.0,
+"traffic_max_targets": 63
+```
+
+Traffic slots start at index 1; slot 0 is X-Plane ownship. Slots are scanned sparsely because X-Plane does not guarantee consecutive TCAS entries. TCAS geometric altitude is converted to pressure altitude by applying the current ownship pressure/geometric offset, and weight-on-wheels supplies the air/ground state when available. Targets with a reported Mode-S code retain it as an ADS-B ICAO address. Built-in AI targets without one receive a deterministic synthetic address and the GDL90 `TIS-B Track File` address type, so they remain visible without impersonating a real ICAO allocation. Traffic reports use conservative NIC/NACp 8 values and unknown emitter category rather than claiming simulator-ownship integrity.
+
 ## Troubleshooting
 
 ### Plugin doesn't load
@@ -223,8 +237,9 @@ This plugin currently transmits a subset of GDL90 messages:
 |------------|------|-------------|
 | 0x00 | Heartbeat | Status and timing information (1 Hz) |
 | 0x0A | Ownship Report | Own aircraft position and status |
+| 0x14 | Traffic Report | X-Plane TCAS targets from LiveTraffic/AI/multiplayer |
 
-Other GDL90 message types (e.g., Traffic, Uplink Data, Ownship Geometric Altitude) are not transmitted yet.
+Other GDL90 message types (e.g., Uplink Data and Ownship Geometric Altitude) are not transmitted yet.
 
 ### Message Format
 
@@ -267,6 +282,7 @@ EFB Application
 | `sim/flightmodel/position/vh_ind_fpm` | Vertical speed (fpm) |
 | `sim/flightmodel/failures/onground_any` | Airborne status |
 | `sim/aircraft/view/acf_tailnum` | Aircraft tail number (callsign) |
+| `sim/cockpit2/tcas/targets/*` | LiveTraffic/AI TCAS target identity, position, velocity, and track |
 
 ## Contributing
 
@@ -302,7 +318,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 - [ ] Geometric altitude support (XPLM 4.1 feature)
 - [x] GUI configuration panel
-- [ ] Traffic Report support (AI/multiplayer aircraft)
+- [x] Traffic Report support (LiveTraffic/AI/multiplayer TCAS targets)
 - [ ] FIS-B weather data integration
 - [ ] Multiple simultaneous unicast targets
 

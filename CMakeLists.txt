@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(xp2gdl90 VERSION 1.1.0 LANGUAGES CXX)
+project(xp2gdl90 VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -50,6 +50,7 @@ set(SDK_PATH "${CMAKE_SOURCE_DIR}/SDK")
 # Source files
 set(CORE_SOURCES
     src/gdl90_encoder.cpp
+    src/traffic_converter.cpp
     src/udp_broadcaster.cpp
 )
 
@@ -68,6 +69,7 @@ set(IMGUI_SOURCES
 
 set(HEADERS
     include/xp2gdl90/gdl90_encoder.h
+    include/xp2gdl90/traffic_converter.h
     include/xp2gdl90/udp_broadcaster.h
 )
 
@@ -173,6 +175,10 @@ elseif(WIN32)
     add_library(${PLUGIN_NAME} MODULE ${PLUGIN_SOURCES} ${IMGUI_SOURCES})
     if(MSVC)
         set_msvc_runtime(${PLUGIN_NAME})
+    else()
+        # Portable MinGW/LLVM-MinGW builds must not require toolchain runtime
+        # DLLs beside the X-Plane plugin.
+        target_link_options(${PLUGIN_NAME} PRIVATE -static)
     endif()
     
     # Set output name
@@ -195,10 +201,13 @@ elseif(WIN32)
         opengl32
     )
     
-    # Export symbols
-    set_target_properties(${PLUGIN_NAME} PROPERTIES
-        LINK_FLAGS "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/win_exports.def"
-    )
+    # MSVC consumes the module-definition file directly. MinGW/LLVM-MinGW
+    # receives the same exports from X-Plane's PLUGIN_API declarations.
+    if(MSVC)
+        set_target_properties(${PLUGIN_NAME} PROPERTIES
+            LINK_FLAGS "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/win_exports.def"
+        )
+    endif()
     
 elseif(UNIX AND NOT APPLE)
     # ====== Linux Configuration ======
@@ -271,9 +280,16 @@ if(XP2GDL90_BUILD_TESTS)
     add_executable(xp2gdl90_tests
         tests/test_main.cpp
         tests/test_gdl90_encoder.cpp
+        tests/test_traffic_converter.cpp
         tests/test_udp_broadcaster.cpp
     )
     target_link_libraries(xp2gdl90_tests PRIVATE xp2gdl90_core)
+    if(WIN32)
+        target_link_libraries(xp2gdl90_tests PRIVATE ws2_32)
+        if(NOT MSVC)
+            target_link_options(xp2gdl90_tests PRIVATE -static)
+        endif()
+    endif()
     xp2gdl90_enable_coverage(xp2gdl90_tests)
     if(XP2GDL90_ENABLE_SOCKET_OPS_TESTS)
         target_compile_definitions(xp2gdl90_tests PRIVATE XP2GDL90_ENABLE_SOCKET_OPS_TESTS=1)

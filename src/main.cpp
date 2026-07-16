@@ -23,17 +23,18 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <iomanip>
 #include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "backends/imgui_impl_opengl2.h"
 #include "imgui.h"
 
 #include "xp2gdl90/gdl90_encoder.h"
+#include "xp2gdl90/traffic_converter.h"
 #include "xp2gdl90/udp_broadcaster.h"
 
 #ifdef _WIN32
@@ -53,6 +54,8 @@ PLUGIN_API void XPluginDisable(void);
 namespace {
 
 constexpr float kMetersPerSecondToKnots = 1.94384f;
+constexpr int kTcasSlotCount = 64;
+constexpr int kTcasFlightIdBytes = 8;
 
 struct Settings {
   std::string target_ip = "192.168.10.219";
@@ -64,6 +67,11 @@ struct Settings {
 
   float heartbeat_rate = 1.0f;
   float position_rate = 2.0f;
+  bool ahrs_enabled = true;
+  float ahrs_rate = 5.0f;
+  bool traffic_enabled = true;
+  float traffic_rate = 1.0f;
+  int traffic_max_targets = 63;
 
   uint8_t nic = 11;
   uint8_t nacp = 11;
@@ -82,14 +90,34 @@ struct PluginState {
   XPLMDataRef pressure_alt_ref = nullptr;
   XPLMDataRef speed_ref = nullptr;
   XPLMDataRef track_ref = nullptr;
+  XPLMDataRef heading_ref = nullptr;
+  XPLMDataRef roll_ref = nullptr;
+  XPLMDataRef pitch_ref = nullptr;
+  XPLMDataRef ias_ref = nullptr;
+  XPLMDataRef tas_ref = nullptr;
   XPLMDataRef vs_ref = nullptr;
   XPLMDataRef airborne_ref = nullptr;
   XPLMDataRef sim_time_ref = nullptr;
   XPLMDataRef replay_ref = nullptr;
   XPLMDataRef tailnum_ref = nullptr;
+  XPLMDataRef elevation_ref = nullptr;
+  XPLMDataRef tcas_count_ref = nullptr;
+  XPLMDataRef tcas_modes_ref = nullptr;
+  XPLMDataRef tcas_ssr_mode_ref = nullptr;
+  XPLMDataRef tcas_flight_id_ref = nullptr;
+  XPLMDataRef tcas_lat_ref = nullptr;
+  XPLMDataRef tcas_lon_ref = nullptr;
+  XPLMDataRef tcas_ele_ref = nullptr;
+  XPLMDataRef tcas_vs_ref = nullptr;
+  XPLMDataRef tcas_track_ref = nullptr;
+  XPLMDataRef tcas_speed_ref = nullptr;
+  XPLMDataRef tcas_weight_on_wheels_ref = nullptr;
+  bool traffic_datarefs_available = false;
 
   float last_heartbeat = 0.0f;
   float last_position = 0.0f;
+  float last_ahrs = 0.0f;
+  float last_traffic = 0.0f;
 
   bool initialized = false;
   bool enabled = false;
@@ -117,6 +145,9 @@ struct PluginState {
   int settings_emitter_category = 0;
   float settings_heartbeat_rate = 0.0f;
   float settings_position_rate = 0.0f;
+  bool settings_traffic_enabled = true;
+  float settings_traffic_rate = 0.0f;
+  int settings_traffic_max_targets = 0;
   int settings_nic = 0;
   int settings_nacp = 0;
   bool settings_debug_logging = false;
@@ -124,9 +155,15 @@ struct PluginState {
 
   uint64_t heartbeat_packets_sent = 0;
   uint64_t position_packets_sent = 0;
+  uint64_t ahrs_packets_sent = 0;
+  uint64_t traffic_packets_sent = 0;
+  int last_traffic_target_count = 0;
+  int last_tcas_reported_aircraft = 0;
   uint64_t bytes_sent = 0;
   int last_heartbeat_send_bytes = 0;
   int last_position_send_bytes = 0;
+  int last_ahrs_send_bytes = 0;
+  int last_traffic_send_bytes = 0;
   std::string last_send_error;
 };
 
@@ -309,6 +346,112 @@ gdl90::PositionData GetOwnshipData(const Settings& cfg) {
   return data;
 }
 
+gdl90::AhrsData GetAhrsData() {
+  const float ias_kt = XPLMGetDataf(g_state.ias_ref);
+  const float tas_mps = XPLMGetDataf(g_state.tas_ref);
+  const auto encode_speed = [](float knots) -> uint16_t {
+    if (!std::isfinite(static_cast<double>(knots)) || knots < 0.0f) {
+      return 0xFFFF;
+    }
+    return ClampFloatToInt<uint16_t>(std::round(knots));
+  };
+  return {
+      XPLMGetDataf(g_state.roll_ref),
+      XPLMGetDataf(g_state.pitch_ref),
+      XPLMGetDataf(g_state.heading_ref),
+      false,
+      encode_speed(ias_kt),
+      encode_speed(tas_mps * kMetersPerSecondToKnots),
+  };
+}
+
+std::string ReadTcasFlightId(const std::array<char, kTcasSlotCount * kTcasFlightIdBytes>& ids,
+                             int slot) {
+  if (slot < 0 || slot >= kTcasSlotCount) {
+    return "";
+  }
+  const char* start = ids.data() + (slot * kTcasFlightIdBytes);
+  size_t length = 0;
+  while (length < kTcasFlightIdBytes && start[length] != '\0') {
+    ++length;
+  }
+  return Trim(std::string(start, length));
+}
+
+std::vector<gdl90::PositionData> GetTrafficData(const Settings& cfg) {
+  std::vector<gdl90::PositionData> traffic;
+  if (!cfg.traffic_enabled || !g_state.traffic_datarefs_available) {
+    return traffic;
+  }
+
+  std::array<int, kTcasSlotCount> mode_s{};
+  std::array<int, kTcasSlotCount> ssr_mode{};
+  std::array<int, kTcasSlotCount> weight_on_wheels{};
+  std::array<char, kTcasSlotCount * kTcasFlightIdBytes> flight_ids{};
+  std::array<float, kTcasSlotCount> lat{};
+  std::array<float, kTcasSlotCount> lon{};
+  std::array<float, kTcasSlotCount> elevation_m{};
+  std::array<float, kTcasSlotCount> vertical_speed_fpm{};
+  std::array<float, kTcasSlotCount> true_track_deg{};
+  std::array<float, kTcasSlotCount> speed_mps{};
+
+  XPLMGetDatavi(g_state.tcas_modes_ref, mode_s.data(), 0, kTcasSlotCount);
+  XPLMGetDatavi(g_state.tcas_ssr_mode_ref, ssr_mode.data(), 0,
+                kTcasSlotCount);
+  XPLMGetDatavi(g_state.tcas_weight_on_wheels_ref, weight_on_wheels.data(), 0,
+                kTcasSlotCount);
+  XPLMGetDatab(g_state.tcas_flight_id_ref, flight_ids.data(), 0,
+               static_cast<int>(flight_ids.size()));
+  XPLMGetDatavf(g_state.tcas_lat_ref, lat.data(), 0, kTcasSlotCount);
+  XPLMGetDatavf(g_state.tcas_lon_ref, lon.data(), 0, kTcasSlotCount);
+  XPLMGetDatavf(g_state.tcas_ele_ref, elevation_m.data(), 0, kTcasSlotCount);
+  XPLMGetDatavf(g_state.tcas_vs_ref, vertical_speed_fpm.data(), 0,
+                kTcasSlotCount);
+  XPLMGetDatavf(g_state.tcas_track_ref, true_track_deg.data(), 0,
+                kTcasSlotCount);
+  XPLMGetDatavf(g_state.tcas_speed_ref, speed_mps.data(), 0, kTcasSlotCount);
+
+  // X-Plane's TCAS elevation is geometric MSL. GDL90 requires pressure
+  // altitude, so apply the ownship pressure-vs-geometric offset. This keeps
+  // simulator traffic vertically consistent with the local weather model.
+  const double ownship_pressure_ft = XPLMGetDatad(g_state.pressure_alt_ref);
+  const double ownship_geometric_ft =
+      XPLMGetDatad(g_state.elevation_ref) * 3.28083989501312;
+  const double pressure_offset_ft = ownship_pressure_ft - ownship_geometric_ft;
+  g_state.last_tcas_reported_aircraft = XPLMGetDatai(g_state.tcas_count_ref);
+
+  traffic::ConversionOptions conversion_options;
+  conversion_options.ownship_address = cfg.icao_address;
+  conversion_options.pressure_altitude_offset_ft = pressure_offset_ft;
+  conversion_options.nic = 8;
+  conversion_options.nacp = 8;
+
+  const int max_slot = (std::min)(kTcasSlotCount - 1,
+                                  (std::max)(0, cfg.traffic_max_targets));
+  traffic.reserve(static_cast<size_t>(max_slot));
+  for (int slot = 1; slot <= max_slot; ++slot) {
+    traffic::TcasTargetSample sample;
+    sample.slot = slot;
+    sample.mode_s_id = mode_s[slot] > 0
+                           ? static_cast<uint32_t>(mode_s[slot])
+                           : 0u;
+    sample.ssr_mode = ssr_mode[slot];
+    sample.flight_id = ReadTcasFlightId(flight_ids, slot);
+    sample.latitude = lat[slot];
+    sample.longitude = lon[slot];
+    sample.elevation_m = elevation_m[slot];
+    sample.vertical_speed_fpm = vertical_speed_fpm[slot];
+    sample.true_track_deg = true_track_deg[slot];
+    sample.speed_mps = speed_mps[slot];
+    sample.weight_on_wheels = weight_on_wheels[slot];
+    auto converted = traffic::ConvertTcasTarget(sample, conversion_options);
+    if (converted) {
+      traffic.push_back(std::move(*converted));
+    }
+  }
+  return traffic;
+}
+
 bool SaveSettingsToDisk(std::string* out_error) {
   std::ofstream file(g_state.settings_path, std::ios::binary | std::ios::trunc);
   if (!file.is_open()) {
@@ -370,6 +513,11 @@ bool SaveSettingsToDisk(std::string* out_error) {
   file << "  \"emitter_category\": " << static_cast<unsigned int>(s.emitter_category) << ",\n";
   file << "  \"heartbeat_rate\": " << s.heartbeat_rate << ",\n";
   file << "  \"position_rate\": " << s.position_rate << ",\n";
+  file << "  \"ahrs_enabled\": " << (s.ahrs_enabled ? "true" : "false") << ",\n";
+  file << "  \"ahrs_rate\": " << s.ahrs_rate << ",\n";
+  file << "  \"traffic_enabled\": " << (s.traffic_enabled ? "true" : "false") << ",\n";
+  file << "  \"traffic_rate\": " << s.traffic_rate << ",\n";
+  file << "  \"traffic_max_targets\": " << s.traffic_max_targets << ",\n";
   file << "  \"nic\": " << static_cast<unsigned int>(s.nic) << ",\n";
   file << "  \"nacp\": " << static_cast<unsigned int>(s.nacp) << ",\n";
   file << "  \"debug_logging\": " << (s.debug_logging ? "true" : "false") << ",\n";
@@ -632,7 +780,8 @@ bool LoadSettingsFromDisk(Settings* out_settings, std::string* out_error) {
       } else {
         if (!value.empty()) s.callsign = value.substr(0, 8);
       }
-    } else if (key == "debug_logging" || key == "log_messages") {
+    } else if (key == "debug_logging" || key == "log_messages" ||
+               key == "traffic_enabled" || key == "ahrs_enabled") {
       bool flag = false;
       if (!json_detail::ParseBool(&c, &flag)) {
         if (out_error) *out_error = "Invalid settings JSON: expected boolean";
@@ -640,9 +789,12 @@ bool LoadSettingsFromDisk(Settings* out_settings, std::string* out_error) {
       }
       if (key == "debug_logging") s.debug_logging = flag;
       if (key == "log_messages") s.log_messages = flag;
+      if (key == "traffic_enabled") s.traffic_enabled = flag;
+      if (key == "ahrs_enabled") s.ahrs_enabled = flag;
     } else if (key == "target_port" || key == "icao_address" ||
                key == "emitter_category" || key == "heartbeat_rate" ||
-               key == "position_rate" || key == "nic" || key == "nacp") {
+               key == "position_rate" || key == "ahrs_rate" || key == "traffic_rate" ||
+               key == "traffic_max_targets" || key == "nic" || key == "nacp") {
       double number = 0.0;
       if (!json_detail::ParseNumber(&c, &number)) {
         if (out_error) *out_error = "Invalid settings JSON: expected number for key '" + key + "'";
@@ -664,6 +816,14 @@ bool LoadSettingsFromDisk(Settings* out_settings, std::string* out_error) {
         if (number > 0.0) s.heartbeat_rate = static_cast<float>(number);
       } else if (key == "position_rate") {
         if (number > 0.0) s.position_rate = static_cast<float>(number);
+      } else if (key == "ahrs_rate") {
+        if (number > 0.0) s.ahrs_rate = static_cast<float>(number);
+      } else if (key == "traffic_rate") {
+        if (number > 0.0) s.traffic_rate = static_cast<float>(number);
+      } else if (key == "traffic_max_targets") {
+        if (number >= 0.0 && number <= 63.0) {
+          s.traffic_max_targets = static_cast<int>(number);
+        }
       } else if (key == "nic") {
         if (number >= 0.0 && number <= 15.0) {
           s.nic = static_cast<uint8_t>(number);
@@ -774,6 +934,9 @@ void SyncSettingsUiFromConfig() {
   g_state.settings_emitter_category = static_cast<int>(cfg.emitter_category);
   g_state.settings_heartbeat_rate = cfg.heartbeat_rate;
   g_state.settings_position_rate = cfg.position_rate;
+  g_state.settings_traffic_enabled = cfg.traffic_enabled;
+  g_state.settings_traffic_rate = cfg.traffic_rate;
+  g_state.settings_traffic_max_targets = cfg.traffic_max_targets;
   g_state.settings_nic = static_cast<int>(cfg.nic);
   g_state.settings_nacp = static_cast<int>(cfg.nacp);
   g_state.settings_debug_logging = cfg.debug_logging;
@@ -864,6 +1027,23 @@ bool BuildConfigFromSettingsUi(Settings* out_cfg,
     return false;
   }
   cfg.position_rate = g_state.settings_position_rate;
+
+  if (g_state.settings_traffic_rate <= 0.0f) {
+    if (out_error) {
+      *out_error = "Traffic rate must be > 0";
+    }
+    return false;
+  }
+  if (g_state.settings_traffic_max_targets < 0 ||
+      g_state.settings_traffic_max_targets > 63) {
+    if (out_error) {
+      *out_error = "Traffic maximum must be 0-63";
+    }
+    return false;
+  }
+  cfg.traffic_enabled = g_state.settings_traffic_enabled;
+  cfg.traffic_rate = g_state.settings_traffic_rate;
+  cfg.traffic_max_targets = g_state.settings_traffic_max_targets;
 
   if (g_state.settings_nic < 0 || g_state.settings_nic > 15) {
     if (out_error) {
@@ -995,6 +1175,10 @@ void DrawSettingsWindowUI() {
       ImGui::Text("Effective callsign: %s", effective_callsign.c_str());
       ImGui::Text("Heartbeat rate: %.2f Hz | Position rate: %.2f Hz",
                   cfg.heartbeat_rate, cfg.position_rate);
+      ImGui::Text("AHRS: %s at %.2f Hz | packets: %llu (%d bytes last)",
+                  cfg.ahrs_enabled ? "enabled" : "disabled", cfg.ahrs_rate,
+                  static_cast<unsigned long long>(g_state.ahrs_packets_sent),
+                  g_state.last_ahrs_send_bytes);
       ImGui::Text("Broadcast clock: %s", IsReplayActive() ? "wall time (replay)" : "sim time");
       ImGui::Text("Last heartbeat: %.2fs ago | Last position: %.2fs ago",
                   since_heartbeat, since_position);
@@ -1004,6 +1188,13 @@ void DrawSettingsWindowUI() {
       ImGui::Text("Position packets: %llu (%d bytes last)",
                   static_cast<unsigned long long>(g_state.position_packets_sent),
                   g_state.last_position_send_bytes);
+      ImGui::Text("Traffic reports: %llu | emitted/reported: %d/%d (%d bytes last)",
+                  static_cast<unsigned long long>(g_state.traffic_packets_sent),
+                  g_state.last_traffic_target_count,
+                  g_state.last_tcas_reported_aircraft,
+                  g_state.last_traffic_send_bytes);
+      ImGui::Text("TCAS datarefs: %s",
+                  g_state.traffic_datarefs_available ? "available" : "unavailable");
       ImGui::Text("Bytes sent: %llu",
                   static_cast<unsigned long long>(g_state.bytes_sent));
 
@@ -1041,6 +1232,18 @@ void DrawSettingsWindowUI() {
       dirty_now |= ImGui::InputFloat("Position Rate (Hz)",
                                      &g_state.settings_position_rate, 0.1f,
                                      1.0f, "%.2f");
+      ImGui::EndTabItem();
+    }
+
+    if (ImGui::BeginTabItem("Traffic")) {
+      dirty_now |= ImGui::Checkbox("Broadcast TCAS traffic",
+                                    &g_state.settings_traffic_enabled);
+      dirty_now |= ImGui::InputFloat("Traffic Rate (Hz)",
+                                     &g_state.settings_traffic_rate, 0.1f,
+                                     1.0f, "%.2f");
+      dirty_now |= ImGui::InputInt("Maximum targets",
+                                   &g_state.settings_traffic_max_targets);
+      ImGui::TextWrapped("Exports sparse X-Plane TCAS slots populated by built-in AI, LiveTraffic, multiplayer, or another traffic provider. AI targets without Mode-S IDs receive deterministic GDL90 Track File identities.");
       ImGui::EndTabItem();
     }
 
@@ -1123,6 +1326,9 @@ void DrawSettingsWindowUI() {
         static_cast<int>(defaults.emitter_category);
     g_state.settings_heartbeat_rate = defaults.heartbeat_rate;
     g_state.settings_position_rate = defaults.position_rate;
+    g_state.settings_traffic_enabled = defaults.traffic_enabled;
+    g_state.settings_traffic_rate = defaults.traffic_rate;
+    g_state.settings_traffic_max_targets = defaults.traffic_max_targets;
     g_state.settings_nic = static_cast<int>(defaults.nic);
     g_state.settings_nacp = static_cast<int>(defaults.nacp);
     g_state.settings_debug_logging = defaults.debug_logging;
@@ -1441,6 +1647,8 @@ PLUGIN_API int XPluginStart(char* outName, char* outSig, char* outDesc) {
   g_state.enabled = false;
   g_state.last_heartbeat = 0.0f;
   g_state.last_position = 0.0f;
+  g_state.last_ahrs = 0.0f;
+  g_state.last_traffic = 0.0f;
 
   g_state.encoder = std::make_unique<gdl90::GDL90Encoder>();
 
@@ -1478,12 +1686,29 @@ PLUGIN_API int XPluginStart(char* outName, char* outSig, char* outDesc) {
   g_state.pressure_alt_ref =
       XPLMFindDataRef("sim/flightmodel2/position/pressure_altitude");
   g_state.speed_ref = XPLMFindDataRef("sim/flightmodel/position/groundspeed");
-  g_state.track_ref = XPLMFindDataRef("sim/flightmodel/position/true_psi");
+  g_state.track_ref = XPLMFindDataRef("sim/flightmodel/position/hpath");
+  g_state.heading_ref = XPLMFindDataRef("sim/flightmodel/position/true_psi");
+  g_state.roll_ref = XPLMFindDataRef("sim/flightmodel/position/phi");
+  g_state.pitch_ref = XPLMFindDataRef("sim/flightmodel/position/theta");
+  g_state.ias_ref = XPLMFindDataRef("sim/flightmodel/position/indicated_airspeed");
+  g_state.tas_ref = XPLMFindDataRef("sim/flightmodel/position/true_airspeed");
   g_state.vs_ref = XPLMFindDataRef("sim/flightmodel/position/vh_ind_fpm");
   g_state.airborne_ref = XPLMFindDataRef("sim/flightmodel/failures/onground_any");
   g_state.sim_time_ref = XPLMFindDataRef("sim/time/total_flight_time_sec");
   g_state.replay_ref = XPLMFindDataRef("sim/time/is_in_replay");
   g_state.tailnum_ref = XPLMFindDataRef("sim/aircraft/view/acf_tailnum");
+  g_state.elevation_ref = XPLMFindDataRef("sim/flightmodel/position/elevation");
+  g_state.tcas_count_ref = XPLMFindDataRef("sim/cockpit2/tcas/indicators/tcas_num_acf");
+  g_state.tcas_modes_ref = XPLMFindDataRef("sim/cockpit2/tcas/targets/modeS_id");
+  g_state.tcas_ssr_mode_ref = XPLMFindDataRef("sim/cockpit2/tcas/targets/ssr_mode");
+  g_state.tcas_flight_id_ref = XPLMFindDataRef("sim/cockpit2/tcas/targets/flight_id");
+  g_state.tcas_lat_ref = XPLMFindDataRef("sim/cockpit2/tcas/targets/position/lat");
+  g_state.tcas_lon_ref = XPLMFindDataRef("sim/cockpit2/tcas/targets/position/lon");
+  g_state.tcas_ele_ref = XPLMFindDataRef("sim/cockpit2/tcas/targets/position/ele");
+  g_state.tcas_vs_ref = XPLMFindDataRef("sim/cockpit2/tcas/targets/position/vertical_speed");
+  g_state.tcas_track_ref = XPLMFindDataRef("sim/cockpit2/tcas/targets/position/hpath");
+  g_state.tcas_speed_ref = XPLMFindDataRef("sim/cockpit2/tcas/targets/position/V_msc");
+  g_state.tcas_weight_on_wheels_ref = XPLMFindDataRef("sim/cockpit2/tcas/targets/position/weight_on_wheels");
 
   bool datarefs_ok = true;
   datarefs_ok &= VerifyDataRef(g_state.lat_ref,
@@ -1496,13 +1721,37 @@ PLUGIN_API int XPluginStart(char* outName, char* outSig, char* outDesc) {
   datarefs_ok &= VerifyDataRef(g_state.speed_ref,
                                "sim/flightmodel/position/groundspeed");
   datarefs_ok &= VerifyDataRef(g_state.track_ref,
+                               "sim/flightmodel/position/hpath");
+  datarefs_ok &= VerifyDataRef(g_state.heading_ref,
                                "sim/flightmodel/position/true_psi");
+  datarefs_ok &= VerifyDataRef(g_state.roll_ref,
+                               "sim/flightmodel/position/phi");
+  datarefs_ok &= VerifyDataRef(g_state.pitch_ref,
+                               "sim/flightmodel/position/theta");
+  datarefs_ok &= VerifyDataRef(g_state.ias_ref,
+                               "sim/flightmodel/position/indicated_airspeed");
+  datarefs_ok &= VerifyDataRef(g_state.tas_ref,
+                               "sim/flightmodel/position/true_airspeed");
   datarefs_ok &= VerifyDataRef(g_state.vs_ref,
                                "sim/flightmodel/position/vh_ind_fpm");
   datarefs_ok &= VerifyDataRef(g_state.airborne_ref,
                                "sim/flightmodel/failures/onground_any");
   datarefs_ok &= VerifyDataRef(g_state.sim_time_ref,
                                "sim/time/total_flight_time_sec");
+  datarefs_ok &= VerifyDataRef(g_state.elevation_ref,
+                               "sim/flightmodel/position/elevation");
+
+  g_state.traffic_datarefs_available =
+      g_state.tcas_count_ref && g_state.tcas_modes_ref &&
+      g_state.tcas_ssr_mode_ref && g_state.tcas_flight_id_ref &&
+      g_state.tcas_lat_ref && g_state.tcas_lon_ref && g_state.tcas_ele_ref &&
+      g_state.tcas_vs_ref && g_state.tcas_track_ref && g_state.tcas_speed_ref &&
+      g_state.tcas_weight_on_wheels_ref;
+  if (!g_state.traffic_datarefs_available) {
+    LogMessage("Warning: TCAS datarefs unavailable; ownship broadcasting will continue");
+  } else {
+    LogMessage("TCAS traffic datarefs available");
+  }
 
   if (!datarefs_ok) {
     LogMessage("ERROR: Failed to find required datarefs");
@@ -1603,6 +1852,12 @@ float FlightLoopCallback(float in_elapsed_since_last_call,
   if (clock_time < g_state.last_position) {
     g_state.last_position = clock_time;
   }
+  if (clock_time < g_state.last_ahrs) {
+    g_state.last_ahrs = clock_time;
+  }
+  if (clock_time < g_state.last_traffic) {
+    g_state.last_traffic = clock_time;
+  }
 
   if (cfg.heartbeat_rate > 0.0f &&
       clock_time - g_state.last_heartbeat >= (1.0f / cfg.heartbeat_rate)) {
@@ -1633,6 +1888,42 @@ float FlightLoopCallback(float in_elapsed_since_last_call,
       g_state.last_send_error = g_state.broadcaster->getLastError();
     }
     g_state.last_position = clock_time;
+  }
+
+  if (cfg.ahrs_enabled && cfg.ahrs_rate > 0.0f &&
+      clock_time - g_state.last_ahrs >= (1.0f / cfg.ahrs_rate)) {
+    const auto ahrs_msg = g_state.encoder->createForeFlightAhrs(GetAhrsData());
+    const int sent = g_state.broadcaster->send(ahrs_msg);
+    g_state.last_ahrs_send_bytes = sent;
+    if (sent >= 0) {
+      g_state.bytes_sent += static_cast<uint64_t>(sent);
+      g_state.ahrs_packets_sent++;
+      g_state.last_send_error.clear();
+    } else {
+      g_state.last_send_error = g_state.broadcaster->getLastError();
+    }
+    g_state.last_ahrs = clock_time;
+  }
+
+  if (cfg.traffic_enabled && cfg.traffic_rate > 0.0f &&
+      clock_time - g_state.last_traffic >= (1.0f / cfg.traffic_rate)) {
+    const auto traffic = GetTrafficData(cfg);
+    g_state.last_traffic_target_count = static_cast<int>(traffic.size());
+    g_state.last_traffic_send_bytes = 0;
+    for (const auto& target : traffic) {
+      const auto traffic_msg = g_state.encoder->createTrafficReport(target);
+      const int sent = g_state.broadcaster->send(traffic_msg);
+      g_state.last_traffic_send_bytes = sent;
+      if (sent >= 0) {
+        g_state.bytes_sent += static_cast<uint64_t>(sent);
+        g_state.traffic_packets_sent++;
+        g_state.last_send_error.clear();
+      } else {
+        g_state.last_send_error = g_state.broadcaster->getLastError();
+        break;
+      }
+    }
+    g_state.last_traffic = clock_time;
   }
 
   return -1.0f;

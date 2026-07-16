@@ -269,4 +269,42 @@ std::vector<uint8_t> GDL90Encoder::createTrafficReport(
   return createPositionReport(MSG_ID_TRAFFIC_REPORT, data);
 }
 
+std::vector<uint8_t> GDL90Encoder::createForeFlightAhrs(
+    const AhrsData& data) {
+  auto append_u16_be = [](std::vector<uint8_t>* payload, uint16_t value) {
+    payload->push_back(static_cast<uint8_t>((value >> 8) & 0xFF));
+    payload->push_back(static_cast<uint8_t>(value & 0xFF));
+  };
+  auto encode_signed_tenths = [](double degrees) -> uint16_t {
+    if (!std::isfinite(degrees)) {
+      return 0x7FFF;
+    }
+    const long tenths = std::lround(degrees * 10.0);
+    const long bounded = std::max(-32768L, std::min(32766L, tenths));
+    return static_cast<uint16_t>(static_cast<int16_t>(bounded));
+  };
+  auto encode_heading = [](double degrees, bool magnetic) -> uint16_t {
+    if (!std::isfinite(degrees)) {
+      return 0xFFFF;
+    }
+    double normalized = std::fmod(degrees, 360.0);
+    if (normalized < 0.0) normalized += 360.0;
+    const uint16_t tenths = static_cast<uint16_t>(std::lround(normalized * 10.0)) % 3600;
+    return static_cast<uint16_t>(tenths | (magnetic ? 0x8000 : 0x0000));
+  };
+
+  // ForeFlight's GDL90 extension is a normal framed/escaped GDL90 payload.
+  // AHRS is exactly 12 payload bytes: 65 01 + roll/pitch/heading/IAS/TAS.
+  std::vector<uint8_t> payload;
+  payload.reserve(12);
+  payload.push_back(MSG_ID_FOREFLIGHT_EXTENSION);
+  payload.push_back(FOREFLIGHT_SUB_ID_AHRS);
+  append_u16_be(&payload, encode_signed_tenths(data.roll_deg));
+  append_u16_be(&payload, encode_signed_tenths(data.pitch_deg));
+  append_u16_be(&payload, encode_heading(data.heading_deg, data.heading_is_magnetic));
+  append_u16_be(&payload, data.ias_kt);
+  append_u16_be(&payload, data.tas_kt);
+  return prepareMessage(payload);
+}
+
 }  // namespace gdl90

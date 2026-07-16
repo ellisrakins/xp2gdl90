@@ -282,12 +282,16 @@ TEST_CASE("Traffic report escapes special bytes") {
   data.icao_address = 0x00BEEF;
   data.callsign = std::string("AB") + '\x7E' + '\x7D' + "CD";
   data.emitter_category = gdl90::EmitterCategory::LIGHT;
-  data.address_type = gdl90::AddressType::TISB_ICAO;
+  data.address_type = gdl90::AddressType::TISB_TRACK_FILE;
   data.alert_status = 0;
   data.emergency_code = 0;
 
   const auto message = encoder.createTrafficReport(data);
   const auto payload = ExtractPayload(message);
+
+  ASSERT_EQ(static_cast<uint8_t>(gdl90::MSG_ID_TRAFFIC_REPORT), payload[0]);
+  ASSERT_EQ(static_cast<uint8_t>(gdl90::AddressType::TISB_TRACK_FILE),
+            static_cast<uint8_t>(payload[1] & 0x0F));
 
   bool found_escape = false;
   for (size_t i = 0; i + 1 < message.size(); ++i) {
@@ -305,4 +309,46 @@ TEST_CASE("Traffic report escapes special bytes") {
   const uint16_t altitude = EncodeAltitude(-5000);
   ASSERT_EQ(static_cast<uint8_t>((altitude >> 4) & 0xFF), payload[11]);
   ASSERT_EQ(EncodeTrack(180), payload[17]);
+}
+
+TEST_CASE("ForeFlight AHRS extension encodes true aircraft attitude") {
+  gdl90::GDL90Encoder encoder;
+  const gdl90::AhrsData data{
+      12.3, -4.5, 274.5, false, 112, 121,
+  };
+
+  const auto payload = ExtractPayload(encoder.createForeFlightAhrs(data));
+
+  ASSERT_EQ(static_cast<size_t>(12), payload.size());
+  ASSERT_EQ(static_cast<uint8_t>(0x65), payload[0]);
+  ASSERT_EQ(static_cast<uint8_t>(0x01), payload[1]);
+  ASSERT_EQ(static_cast<uint8_t>(0x00), payload[2]);
+  ASSERT_EQ(static_cast<uint8_t>(0x7B), payload[3]);
+  ASSERT_EQ(static_cast<uint8_t>(0xFF), payload[4]);
+  ASSERT_EQ(static_cast<uint8_t>(0xD3), payload[5]);
+  ASSERT_EQ(static_cast<uint8_t>(0x0A), payload[6]);
+  ASSERT_EQ(static_cast<uint8_t>(0xB9), payload[7]);
+  ASSERT_EQ(static_cast<uint8_t>(0x00), payload[8]);
+  ASSERT_EQ(static_cast<uint8_t>(112), payload[9]);
+  ASSERT_EQ(static_cast<uint8_t>(0x00), payload[10]);
+  ASSERT_EQ(static_cast<uint8_t>(121), payload[11]);
+}
+
+TEST_CASE("ForeFlight AHRS extension uses invalid sentinels") {
+  gdl90::GDL90Encoder encoder;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const gdl90::AhrsData data{nan, nan, nan, true, 0xFFFF, 0xFFFF};
+
+  const auto payload = ExtractPayload(encoder.createForeFlightAhrs(data));
+
+  ASSERT_EQ(static_cast<uint8_t>(0x7F), payload[2]);
+  ASSERT_EQ(static_cast<uint8_t>(0xFF), payload[3]);
+  ASSERT_EQ(static_cast<uint8_t>(0x7F), payload[4]);
+  ASSERT_EQ(static_cast<uint8_t>(0xFF), payload[5]);
+  ASSERT_EQ(static_cast<uint8_t>(0xFF), payload[6]);
+  ASSERT_EQ(static_cast<uint8_t>(0xFF), payload[7]);
+  ASSERT_EQ(static_cast<uint8_t>(0xFF), payload[8]);
+  ASSERT_EQ(static_cast<uint8_t>(0xFF), payload[9]);
+  ASSERT_EQ(static_cast<uint8_t>(0xFF), payload[10]);
+  ASSERT_EQ(static_cast<uint8_t>(0xFF), payload[11]);
 }

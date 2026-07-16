@@ -18,6 +18,8 @@ namespace gdl90 {
 constexpr uint8_t MSG_ID_HEARTBEAT = 0x00;
 constexpr uint8_t MSG_ID_OWNSHIP_REPORT = 0x0A;
 constexpr uint8_t MSG_ID_TRAFFIC_REPORT = 0x14;
+constexpr uint8_t MSG_ID_FOREFLIGHT_EXTENSION = 0x65;
+constexpr uint8_t FOREFLIGHT_SUB_ID_AHRS = 0x01;
 
 constexpr uint16_t ALTITUDE_INVALID = 0xFFF;
 constexpr uint16_t VELOCITY_INVALID = 0xFFF;
@@ -75,6 +77,15 @@ struct PositionData {
   uint8_t emergency_code;
 };
 
+struct AhrsData {
+  double roll_deg;
+  double pitch_deg;
+  double heading_deg;
+  bool heading_is_magnetic;
+  uint16_t ias_kt;
+  uint16_t tas_kt;
+};
+
 class GDL90Encoder {
  public:
   GDL90Encoder();
@@ -85,6 +96,7 @@ class GDL90Encoder {
                                        bool utc_ok = true);
   std::vector<uint8_t> createOwnshipReport(const PositionData& data);
   std::vector<uint8_t> createTrafficReport(const PositionData& data);
+  std::vector<uint8_t> createForeFlightAhrs(const AhrsData& data);
 
  private:
   static const uint16_t crc16_table_[256];
