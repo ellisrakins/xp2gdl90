@@ -29,10 +29,13 @@ jobs:
       uses: ilammy/msvc-dev-cmd@v1
     
     - name: Configure CMake
-      run: cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}}
+      run: cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DXP2GDL90_BUILD_TESTS=ON
     
     - name: Build
       run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}}
+
+    - name: Test
+      run: ctest --test-dir ${{github.workspace}}/build -C ${{env.BUILD_TYPE}} --output-on-failure
     
     - name: Verify Build
       run: |
@@ -77,10 +80,13 @@ jobs:
         submodules: recursive
     
     - name: Configure CMake
-      run: cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}}
+      run: cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DXP2GDL90_BUILD_TESTS=ON
     
     - name: Build
       run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}}
+
+    - name: Test
+      run: ctest --test-dir ${{github.workspace}}/build -C ${{env.BUILD_TYPE}} --output-on-failure
     
     - name: Verify Build
       run: |
@@ -122,10 +128,13 @@ jobs:
         sudo apt-get install -y build-essential cmake libgl1-mesa-dev
     
     - name: Configure CMake
-      run: cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}}
+      run: cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DXP2GDL90_BUILD_TESTS=ON
     
     - name: Build
       run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}}
+
+    - name: Test
+      run: ctest --test-dir ${{github.workspace}}/build -C ${{env.BUILD_TYPE}} --output-on-failure
     
     - name: Verify Build
       run: |
@@ -218,9 +227,8 @@ jobs:
              ```
              X-Plane 12/Resources/plugins/xp2gdl90/
              ```
-          4. **Configure** your settings in `xp2gdl90.ini`:
-             - Set `target_ip` to your iPad/tablet IP address
-             - Adjust `target_port` if needed (default: 4000)
+          4. **Configure** the target in **Plugins → XP2GDL90 → Settings...**.
+             Settings persist in `Output/preferences/xp2gdl90.json`.
           5. **Start** X-Plane 12
           
           ### Package Structure
@@ -231,7 +239,6 @@ jobs:
           ├── 64/
           │   ├── win.xpl         # Windows 64-bit
           │   └── lin.xpl         # Linux 64-bit
-          ├── xp2gdl90.ini        # Configuration file
           ├── README.md           # Documentation
           └── LICENSE             # MIT License
           ```
@@ -247,7 +254,7 @@ jobs:
           - Real-time ownship position broadcasting
           - GDL90 Heartbeat and Position Report messages
           - Configurable update rates and accuracy settings
-          - INI-based configuration (no GUI required)
+          - In-sim configuration with persistent JSON settings
           - Minimal CPU usage (< 0.1%)
           - Compatible with ForeFlight, Garmin Pilot, WingX, etc.
           
@@ -257,10 +264,10 @@ jobs:
           
           ### Documentation
           
-          For detailed setup instructions, troubleshooting, and configuration options, see the included `README.md` or visit the [GitHub repository](https://github.com/6639835/xp2gdl90).
+          For detailed setup instructions, troubleshooting, and configuration options, see the included `README.md` or visit the [GitHub repository](https://github.com/ellisrakins/xp2gdl90).
           
           ### Issues & Support
           
-          If you encounter any problems, please [open an issue](https://github.com/6639835/xp2gdl90/issues).
+          If you encounter any problems, please [open an issue](https://github.com/ellisrakins/xp2gdl90/issues).
       env:
         GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}

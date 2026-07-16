@@ -1,0 +1,16 @@
+* text=auto
+
+*.bat text eol=crlf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+
+*.lib binary
+*.so binary
+*.pdf binary
+*.ttf binary
+*.xpl binary

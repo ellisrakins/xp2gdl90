@@ -52,11 +52,10 @@ PLUGIN_API void XPluginDisable(void);
 
 namespace {
 
-constexpr double kMetersToFeet = 3.28084;
 constexpr float kMetersPerSecondToKnots = 1.94384f;
 
 struct Settings {
-  std::string target_ip = "192.168.1.100";
+  std::string target_ip = "192.168.10.219";
   uint16_t target_port = 4000;
 
   uint32_t icao_address = 0xABCDEF;
@@ -80,12 +79,13 @@ struct PluginState {
 
   XPLMDataRef lat_ref = nullptr;
   XPLMDataRef lon_ref = nullptr;
-  XPLMDataRef alt_ref = nullptr;
+  XPLMDataRef pressure_alt_ref = nullptr;
   XPLMDataRef speed_ref = nullptr;
   XPLMDataRef track_ref = nullptr;
   XPLMDataRef vs_ref = nullptr;
   XPLMDataRef airborne_ref = nullptr;
   XPLMDataRef sim_time_ref = nullptr;
+  XPLMDataRef replay_ref = nullptr;
   XPLMDataRef tailnum_ref = nullptr;
 
   float last_heartbeat = 0.0f;
@@ -221,6 +221,23 @@ bool VerifyDataRef(XPLMDataRef ref, const char* name) {
   return false;
 }
 
+bool IsReplayActive() {
+  return g_state.replay_ref && XPLMGetDatai(g_state.replay_ref) != 0;
+}
+
+float GetBroadcastClockSeconds() {
+  if (IsReplayActive()) {
+    return static_cast<float>(XPLMGetElapsedTime());
+  }
+  if (g_state.sim_time_ref) {
+    const float sim_time = XPLMGetDataf(g_state.sim_time_ref);
+    if (std::isfinite(sim_time) && sim_time >= 0.0f) {
+      return sim_time;
+    }
+  }
+  return static_cast<float>(XPLMGetElapsedTime());
+}
+
 bool ApplyConfigToRuntime(const Settings& new_cfg,
                           std::string* out_error) {
   if (!g_state.broadcaster) {
@@ -260,8 +277,10 @@ gdl90::PositionData GetOwnshipData(const Settings& cfg) {
   data.latitude = XPLMGetDatad(g_state.lat_ref);
   data.longitude = XPLMGetDatad(g_state.lon_ref);
 
-  const double altitude_meters = XPLMGetDatad(g_state.alt_ref);
-  data.altitude = ClampFloatToInt<int32_t>(altitude_meters * kMetersToFeet);
+  // GDL90 traffic/ownship reports require pressure altitude referenced to
+  // 29.92 inHg, not geometric MSL altitude.
+  data.altitude =
+      ClampFloatToInt<int32_t>(XPLMGetDatad(g_state.pressure_alt_ref));
 
   const float speed_ms = XPLMGetDataf(g_state.speed_ref);
   data.h_velocity = ClampFloatToInt<uint16_t>(speed_ms * kMetersPerSecondToKnots);
@@ -638,16 +657,21 @@ bool LoadSettingsFromDisk(Settings* out_settings, std::string* out_error) {
         s.icao_address =
             static_cast<uint32_t>(static_cast<unsigned int>(number)) & 0xFFFFFFu;
       } else if (key == "emitter_category") {
-        s.emitter_category =
-            static_cast<uint8_t>(static_cast<unsigned int>(number) & 0xFFu);
+        if (number >= 0.0 && number <= 15.0) {
+          s.emitter_category = static_cast<uint8_t>(number);
+        }
       } else if (key == "heartbeat_rate") {
         if (number > 0.0) s.heartbeat_rate = static_cast<float>(number);
       } else if (key == "position_rate") {
         if (number > 0.0) s.position_rate = static_cast<float>(number);
       } else if (key == "nic") {
-        s.nic = static_cast<uint8_t>(static_cast<unsigned int>(number) & 0xFFu);
+        if (number >= 0.0 && number <= 15.0) {
+          s.nic = static_cast<uint8_t>(number);
+        }
       } else if (key == "nacp") {
-        s.nacp = static_cast<uint8_t>(static_cast<unsigned int>(number) & 0xFFu);
+        if (number >= 0.0 && number <= 15.0) {
+          s.nacp = static_cast<uint8_t>(number);
+        }
       }
     } else {
       // Forward-compat: ignore unknown keys (any primitive JSON value).
@@ -817,9 +841,9 @@ bool BuildConfigFromSettingsUi(Settings* out_cfg,
   cfg.callsign = Trim(g_state.settings_callsign).substr(0, 8);
 
   if (g_state.settings_emitter_category < 0 ||
-      g_state.settings_emitter_category > 255) {
+      g_state.settings_emitter_category > 15) {
     if (out_error) {
-      *out_error = "Emitter category must be 0-255";
+      *out_error = "Emitter category must be 0-15";
     }
     return false;
   }
@@ -841,17 +865,17 @@ bool BuildConfigFromSettingsUi(Settings* out_cfg,
   }
   cfg.position_rate = g_state.settings_position_rate;
 
-  if (g_state.settings_nic < 0 || g_state.settings_nic > 255) {
+  if (g_state.settings_nic < 0 || g_state.settings_nic > 15) {
     if (out_error) {
-      *out_error = "NIC must be 0-255";
+      *out_error = "NIC must be 0-15";
     }
     return false;
   }
   cfg.nic = static_cast<uint8_t>(g_state.settings_nic);
 
-  if (g_state.settings_nacp < 0 || g_state.settings_nacp > 255) {
+  if (g_state.settings_nacp < 0 || g_state.settings_nacp > 15) {
     if (out_error) {
-      *out_error = "NACp must be 0-255";
+      *out_error = "NACp must be 0-15";
     }
     return false;
   }
@@ -953,12 +977,11 @@ void DrawSettingsWindowUI() {
   ImGui::Text("Target: %s:%u", cfg.target_ip.c_str(),
               static_cast<unsigned int>(cfg.target_port));
 
-  const float sim_time =
-      g_state.sim_time_ref ? XPLMGetDataf(g_state.sim_time_ref) : 0.0f;
+  const float clock_time = GetBroadcastClockSeconds();
   const float since_heartbeat =
-      (g_state.last_heartbeat > 0.0f) ? (sim_time - g_state.last_heartbeat) : 0.0f;
+      (g_state.last_heartbeat > 0.0f) ? (clock_time - g_state.last_heartbeat) : 0.0f;
   const float since_position =
-      (g_state.last_position > 0.0f) ? (sim_time - g_state.last_position) : 0.0f;
+      (g_state.last_position > 0.0f) ? (clock_time - g_state.last_position) : 0.0f;
 
   const std::string tail = ReadTailNumber();
   const std::string effective_callsign = !tail.empty() ? tail : cfg.callsign;
@@ -972,6 +995,7 @@ void DrawSettingsWindowUI() {
       ImGui::Text("Effective callsign: %s", effective_callsign.c_str());
       ImGui::Text("Heartbeat rate: %.2f Hz | Position rate: %.2f Hz",
                   cfg.heartbeat_rate, cfg.position_rate);
+      ImGui::Text("Broadcast clock: %s", IsReplayActive() ? "wall time (replay)" : "sim time");
       ImGui::Text("Last heartbeat: %.2fs ago | Last position: %.2fs ago",
                   since_heartbeat, since_position);
       ImGui::Text("Heartbeat packets: %llu (%d bytes last)",
@@ -1451,12 +1475,14 @@ PLUGIN_API int XPluginStart(char* outName, char* outSig, char* outDesc) {
 
   g_state.lat_ref = XPLMFindDataRef("sim/flightmodel/position/latitude");
   g_state.lon_ref = XPLMFindDataRef("sim/flightmodel/position/longitude");
-  g_state.alt_ref = XPLMFindDataRef("sim/flightmodel/position/elevation");
+  g_state.pressure_alt_ref =
+      XPLMFindDataRef("sim/flightmodel2/position/pressure_altitude");
   g_state.speed_ref = XPLMFindDataRef("sim/flightmodel/position/groundspeed");
   g_state.track_ref = XPLMFindDataRef("sim/flightmodel/position/true_psi");
   g_state.vs_ref = XPLMFindDataRef("sim/flightmodel/position/vh_ind_fpm");
   g_state.airborne_ref = XPLMFindDataRef("sim/flightmodel/failures/onground_any");
   g_state.sim_time_ref = XPLMFindDataRef("sim/time/total_flight_time_sec");
+  g_state.replay_ref = XPLMFindDataRef("sim/time/is_in_replay");
   g_state.tailnum_ref = XPLMFindDataRef("sim/aircraft/view/acf_tailnum");
 
   bool datarefs_ok = true;
@@ -1464,8 +1490,9 @@ PLUGIN_API int XPluginStart(char* outName, char* outSig, char* outDesc) {
                                "sim/flightmodel/position/latitude");
   datarefs_ok &= VerifyDataRef(g_state.lon_ref,
                                "sim/flightmodel/position/longitude");
-  datarefs_ok &= VerifyDataRef(g_state.alt_ref,
-                               "sim/flightmodel/position/elevation");
+  datarefs_ok &= VerifyDataRef(
+      g_state.pressure_alt_ref,
+      "sim/flightmodel2/position/pressure_altitude");
   datarefs_ok &= VerifyDataRef(g_state.speed_ref,
                                "sim/flightmodel/position/groundspeed");
   datarefs_ok &= VerifyDataRef(g_state.track_ref,
@@ -1567,11 +1594,18 @@ float FlightLoopCallback(float in_elapsed_since_last_call,
     return -1.0f;
   }
 
-  const float sim_time = XPLMGetDataf(g_state.sim_time_ref);
+  const float clock_time = GetBroadcastClockSeconds();
   const Settings& cfg = g_state.settings;
 
+  if (clock_time < g_state.last_heartbeat) {
+    g_state.last_heartbeat = clock_time;
+  }
+  if (clock_time < g_state.last_position) {
+    g_state.last_position = clock_time;
+  }
+
   if (cfg.heartbeat_rate > 0.0f &&
-      sim_time - g_state.last_heartbeat >= (1.0f / cfg.heartbeat_rate)) {
+      clock_time - g_state.last_heartbeat >= (1.0f / cfg.heartbeat_rate)) {
     const auto heartbeat = g_state.encoder->createHeartbeat(true, true);
     const int sent = g_state.broadcaster->send(heartbeat);
     g_state.last_heartbeat_send_bytes = sent;
@@ -1582,11 +1616,11 @@ float FlightLoopCallback(float in_elapsed_since_last_call,
     } else {
       g_state.last_send_error = g_state.broadcaster->getLastError();
     }
-    g_state.last_heartbeat = sim_time;
+    g_state.last_heartbeat = clock_time;
   }
 
   if (cfg.position_rate > 0.0f &&
-      sim_time - g_state.last_position >= (1.0f / cfg.position_rate)) {
+      clock_time - g_state.last_position >= (1.0f / cfg.position_rate)) {
     const gdl90::PositionData ownship = GetOwnshipData(cfg);
     const auto position_msg = g_state.encoder->createOwnshipReport(ownship);
     const int sent = g_state.broadcaster->send(position_msg);
@@ -1598,7 +1632,7 @@ float FlightLoopCallback(float in_elapsed_since_last_call,
     } else {
       g_state.last_send_error = g_state.broadcaster->getLastError();
     }
-    g_state.last_position = sim_time;
+    g_state.last_position = clock_time;
   }
 
   return -1.0f;

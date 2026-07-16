@@ -1,16 +1,17 @@
 # XP2GDL90 - X-Plane to GDL90 Bridge
 
-[![Build Status](https://github.com/6639835/xp2gdl90/workflows/Build%20XP2GDL90/badge.svg)](https://github.com/6639835/xp2gdl90/actions)
+[![Build Status](https://github.com/ellisrakins/xp2gdl90/actions/workflows/build.yml/badge.svg)](https://github.com/ellisrakins/xp2gdl90/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-A high-performance X-Plane 12 plugin that broadcasts real-time flight data in GDL90 format via UDP. Compatible with ForeFlight, Garmin Pilot, WingX, and other Electronic Flight Bag (EFB) applications.
+A native X-Plane 12 plugin that broadcasts real-time ownship data in GDL90 format via UDP. This private fork is configured for the aicopilot hardware-in-the-loop endpoint while remaining compatible with ForeFlight, Garmin Pilot, WingX, and other GDL90 consumers.
 
 ## Features
 
 - **Real-time Position Broadcasting**: Ownship position, altitude, speed, and heading
 - **High Performance**: Native C++ plugin, minimal CPU overhead
 - **Cross-Platform**: Windows, macOS (Universal), and Linux support
-- **Fully Configurable**: INI-based configuration for all settings
+- **Fully Configurable**: In-sim settings UI with persistent JSON configuration
+- **HIL Ready**: Defaults to the aicopilot endpoint at `192.168.10.219:4000`
 - **Standards Based**: GDL90 framing/CRC/byte-stuffing per Rev A (message subset below)
 - **Easy Setup**: No external dependencies, works out of the box
 
@@ -18,7 +19,7 @@ A high-performance X-Plane 12 plugin that broadcasts real-time flight data in GD
 
 ### Installation
 
-1. **Download** the latest release from [Releases](https://github.com/6639835/xp2gdl90/releases)
+1. **Download** the latest release from [Releases](https://github.com/ellisrakins/xp2gdl90/releases)
 2. **Extract** the ZIP file
 3. **Copy** the `xp2gdl90` folder to:
    ```
@@ -35,6 +36,21 @@ Open **Plugins → XP2GDL90 → Settings...** and set:
 - Update rates and accuracy values
 
 Settings are saved to X‑Plane’s preferences folder as `Output/preferences/xp2gdl90.json`.
+
+### aicopilot HIL Profile
+
+The checked-in default and installed configuration target the current aicopilot endpoint:
+
+```json
+{
+  "target_ip": "192.168.10.219",
+  "target_port": 4000,
+  "heartbeat_rate": 1.0,
+  "position_rate": 2.0
+}
+```
+
+This stream supplies simulated ownship state. Live/recorded traffic remains a separate ADS-B input; this version does not synthesize GDL90 Traffic Report messages from X-Plane AI or multiplayer aircraft.
 
 ### Finding Your iPad's IP Address
 
@@ -106,51 +122,38 @@ The plugin will be built in `build/` directory:
 
 ### Network Settings
 
-```ini
-[Network]
-target_ip = 192.168.1.100    # Target device IP
-                             # - Specific IP: 192.168.1.100
-                             # - Broadcast: 192.168.1.255
-                             # - Global: 255.255.255.255
-target_port = 4000           # UDP port (default: 4000)
+```json
+"target_ip": "192.168.10.219",
+"target_port": 4000
 ```
+
+Use a specific host, a subnet broadcast address such as `192.168.10.255`, or the global broadcast address `255.255.255.255`.
 
 ### Ownship Settings
 
-```ini
-[Ownship]
-icao_address = 0xABCDEF      # 24-bit ICAO address (hex)
-callsign = N12345            # Fallback callsign (auto-reads from X-Plane)
-emitter_category = 1         # Aircraft type:
-                             # 0 = No info
-                             # 1 = Light (<15,500 lbs)
-                             # 2 = Small (15,500-75,000 lbs)
-                             # 3 = Large (75,000-300,000 lbs)
-                             # 5 = Heavy (>300,000 lbs)
-                             # 7 = Rotorcraft
-                             # 9 = Glider
+```json
+"icao_address": 11259375,
+"callsign": "N12345",
+"emitter_category": 1
 ```
+
+`icao_address` is stored as a 24-bit decimal value. The in-sim UI accepts hexadecimal. The aircraft tail number overrides the fallback callsign when available. Common emitter categories are 0 (unknown), 1 (light), 2 (small), 3 (large), 5 (heavy), 7 (rotorcraft), and 9 (glider).
 
 ### Update Rates
 
-```ini
-[Update Rates]
-heartbeat_rate = 1.0         # Heartbeats per second (default: 1)
-position_rate = 2.0          # Position updates/sec (default: 2)
+```json
+"heartbeat_rate": 1.0,
+"position_rate": 2.0
 ```
 
 ### Accuracy Settings
 
-```ini
-[Accuracy]
-nic = 11                     # Navigation Integrity Category
-                             # 11 = HPL < 7.5m (very high precision)
-                             # RECOMMENDED: Use 11 for best EFB compatibility
-                             # Many EFB apps filter out low accuracy reports
-nacp = 11                    # Navigation Accuracy Category
-                             # 11 = HFOM < 3m (very high precision)
-                             # RECOMMENDED: Use 11 for best EFB compatibility
+```json
+"nic": 11,
+"nacp": 11
 ```
+
+The high-integrity defaults prevent EFB applications from filtering the simulated ownship report.
 
 ## Troubleshooting
 
@@ -196,20 +199,18 @@ nacp = 11                    # Navigation Accuracy Category
 
 If you experience frame rate drops, lower the update rates:
 
-```ini
-[Update Rates]
-position_rate = 1.0       # 1 update per second
-heartbeat_rate = 0.5      # Once every 2 seconds
+```json
+"position_rate": 1.0,
+"heartbeat_rate": 0.5
 ```
 
 ### Advanced Debugging
 
 If you need to troubleshoot at a deeper level, you can enable debug logging:
 
-```ini
-[Debug]
-debug_logging = true     # Enable detailed logging (may impact performance)
-log_messages = true      # Log raw message hex dumps
+```json
+"debug_logging": true,
+"log_messages": true
 ```
 
 Then check `X-Plane 12/Log.txt` for detailed output.
@@ -260,7 +261,7 @@ EFB Application
 |---------|---------|
 | `sim/flightmodel/position/latitude` | Ownship latitude |
 | `sim/flightmodel/position/longitude` | Ownship longitude |
-| `sim/flightmodel/position/elevation` | Ownship altitude (MSL) |
+| `sim/flightmodel2/position/pressure_altitude` | Ownship pressure altitude (29.92 inHg) |
 | `sim/flightmodel/position/groundspeed` | Ownship ground speed |
 | `sim/flightmodel/position/true_psi` | Ownship true track angle |
 | `sim/flightmodel/position/vh_ind_fpm` | Vertical speed (fpm) |
@@ -275,7 +276,7 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 
 1. Clone the repository with submodules:
    ```bash
-   git clone --recursive https://github.com/6639835/xp2gdl90.git
+   git clone --recursive https://github.com/ellisrakins/xp2gdl90.git
    ```
 
 2. Build using instructions above
@@ -294,17 +295,16 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ## Support
 
-- **Issues**: [GitHub Issues](https://github.com/6639835/xp2gdl90/issues)
-- **Documentation**: [Wiki](https://github.com/6639835/xp2gdl90/wiki)
-- **Discussions**: [GitHub Discussions](https://github.com/6639835/xp2gdl90/discussions)
+- **Issues**: [GitHub Issues](https://github.com/ellisrakins/xp2gdl90/issues)
+- **Documentation**: [Repository README](https://github.com/ellisrakins/xp2gdl90#readme)
 
 ## Roadmap
 
 - [ ] Geometric altitude support (XPLM 4.1 feature)
-- [ ] GUI configuration panel
+- [x] GUI configuration panel
 - [ ] Traffic Report support (AI/multiplayer aircraft)
 - [ ] FIS-B weather data integration
-- [ ] Multiple EFB simultaneous broadcasting
+- [ ] Multiple simultaneous unicast targets
 
 ---
 
