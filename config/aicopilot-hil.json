@@ -1,0 +1,22 @@
+{
+  "target_ip": "192.168.10.219",
+  "target_port": 4000,
+  "foreflight_auto_discovery": false,
+  "foreflight_broadcast_port": 63093,
+  "icao_address": 11259375,
+  "callsign": "N12345",
+  "emitter_category": 1,
+  "device_name": "XP2GDL90",
+  "device_long_name": "AICOPILOT HIL",
+  "internet_policy": 0,
+  "ahrs_use_magnetic_heading": false,
+  "traffic_enabled": true,
+  "heartbeat_rate": 1.0,
+  "position_rate": 2.0,
+  "traffic_rate": 1.0,
+  "traffic_max_targets": 63,
+  "nic": 11,
+  "nacp": 11,
+  "debug_logging": false,
+  "log_messages": false
+}

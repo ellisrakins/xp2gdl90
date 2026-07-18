@@ -54,6 +54,7 @@ set(SDK_PATH "${CMAKE_SOURCE_DIR}/SDK")
 
 # Source files
 set(CORE_SOURCES
+    src/broadcast_clock.cpp
     src/encoder_support.cpp
     src/foreflight_encoder.cpp
     src/foreflight_protocol.cpp
@@ -62,6 +63,7 @@ set(CORE_SOURCES
     src/settings.cpp
     src/settings_ui.cpp
     src/simple_json.cpp
+    src/traffic_support.cpp
     src/udp_receiver.cpp
     src/udp_broadcaster.cpp
     src/msfs_bridge.cpp
@@ -85,6 +87,7 @@ set(IMGUI_SOURCES
 )
 
 set(HEADERS
+    include/xp2gdl90/broadcast_clock.h
     include/xp2gdl90/foreflight_encoder.h
     include/xp2gdl90/foreflight_protocol.h
     include/xp2gdl90/gdl90_encoder.h
@@ -92,6 +95,7 @@ set(HEADERS
     include/xp2gdl90/settings.h
     include/xp2gdl90/settings_ui.h
     include/xp2gdl90/simple_json.h
+    include/xp2gdl90/traffic_support.h
     include/xp2gdl90/udp_receiver.h
     include/xp2gdl90/udp_broadcaster.h
 )
@@ -195,6 +199,9 @@ elseif(WIN32)
     add_library(${PLUGIN_NAME} MODULE ${PLUGIN_SOURCES} ${IMGUI_SOURCES})
     if(MSVC)
         set_msvc_runtime(${PLUGIN_NAME})
+    else()
+        # Keep LLVM-MinGW/MinGW builds self-contained for X-Plane deployment.
+        target_link_options(${PLUGIN_NAME} PRIVATE -static)
     endif()
     
     # Set output name
@@ -217,10 +224,13 @@ elseif(WIN32)
         opengl32
     )
     
-    # Export symbols
-    set_target_properties(${PLUGIN_NAME} PROPERTIES
-        LINK_FLAGS "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/win_exports.def"
-    )
+    # MSVC consumes the module-definition file directly. MinGW exports the
+    # PLUGIN_API entry points declared by the X-Plane SDK headers.
+    if(MSVC)
+        set_target_properties(${PLUGIN_NAME} PROPERTIES
+            LINK_FLAGS "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/win_exports.def"
+        )
+    endif()
     
 elseif(UNIX AND NOT APPLE)
     # ====== Linux Configuration ======
@@ -383,16 +393,24 @@ if(XP2GDL90_BUILD_TESTS)
     add_executable(xp2gdl90_tests
         tests/test_foreflight_encoder.cpp
         tests/test_foreflight_protocol.cpp
+        tests/test_broadcast_clock.cpp
         tests/test_main.cpp
         tests/test_gdl90_encoder.cpp
         tests/test_protocol_utils.cpp
         tests/test_settings.cpp
         tests/test_settings_ui.cpp
         tests/test_simple_json.cpp
+        tests/test_traffic_support.cpp
         tests/test_udp_broadcaster.cpp
         tests/test_msfs_bridge.cpp
     )
     target_link_libraries(xp2gdl90_tests PRIVATE xp2gdl90_core)
+    if(WIN32)
+        target_link_libraries(xp2gdl90_tests PRIVATE ws2_32)
+        if(NOT MSVC)
+            target_link_options(xp2gdl90_tests PRIVATE -static)
+        endif()
+    endif()
     xp2gdl90_enable_coverage(xp2gdl90_tests)
     if(XP2GDL90_ENABLE_SOCKET_OPS_TESTS)
         target_compile_definitions(xp2gdl90_tests PRIVATE XP2GDL90_ENABLE_SOCKET_OPS_TESTS=1)
